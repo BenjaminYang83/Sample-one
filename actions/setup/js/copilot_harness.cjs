@@ -67,6 +67,10 @@ const MAX_SCHEDULED_EXIT2_RETRIES = 1;
 // If prompt files are larger than this threshold, avoid inlining into argv.
 const PROMPT_FILE_INLINE_THRESHOLD_BYTES = 100 * 1024;
 const PROMPT_FILE_INLINE_THRESHOLD_LABEL = "100KB";
+const STEERING_HOOK_CONFIG_FILENAME = "gh-aw-steering.json";
+const DEFAULT_STEERING_STATE_PATH = "/tmp/gh-aw/copilot-steering-state.json";
+const DEFAULT_STEERING_HOOK_LOG_PATH = "/tmp/gh-aw/sandbox/agent/logs/copilot-steering-hook.log";
+const DEFAULT_MAX_AUTOPILOT_RUNS = 1;
 
 // Pattern to detect transient CAPIError 400 in copilot output
 const CAPI_ERROR_400_PATTERN = /CAPIError:\s*400/;
@@ -296,6 +300,156 @@ function resolvePromptFileArgs(args) {
 }
 
 /**
+ * Parse --max-autopilot-continues from copilot CLI args.
+ * @param {string[]} args
+ * @returns {number}
+ */
+function parseMaxAutopilotContinues(args) {
+  const index = args.indexOf("--max-autopilot-continues");
+  if (index < 0 || index + 1 >= args.length) {
+    return 0;
+  }
+  const parsed = parseInt(args[index + 1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Compute the maximum number of autonomous runs (initial run + autopilot continuations).
+ * @param {string[]} args
+ * @returns {number}
+ */
+function computeMaxAutopilotRuns(args) {
+  if (!args.includes("--autopilot")) {
+    return DEFAULT_MAX_AUTOPILOT_RUNS;
+  }
+  const maxContinues = parseMaxAutopilotContinues(args);
+  if (maxContinues <= 0) {
+    return DEFAULT_MAX_AUTOPILOT_RUNS;
+  }
+  return maxContinues + 1;
+}
+
+/**
+ * Build Copilot CLI hook config for gh-aw steering messages.
+ * @param {string} hookScriptPath
+ * @param {string} nodeExecPath
+ * @returns {{ version: number, hooks: Record<string, Array<{ type: string, bash: string, timeoutSec: number }>> }}
+ */
+function buildSteeringHookConfig(hookScriptPath, nodeExecPath) {
+  // JSON-encode paths so they are safely quoted when embedded into bash hook command strings.
+  const quotedNodePath = JSON.stringify(nodeExecPath);
+  const quotedHookScriptPath = JSON.stringify(hookScriptPath);
+  return {
+    version: 1,
+    hooks: {
+      sessionStart: [
+        {
+          type: "command",
+          bash: `${quotedNodePath} ${quotedHookScriptPath} sessionStart`,
+          timeoutSec: 10,
+        },
+      ],
+      sessionEnd: [
+        {
+          type: "command",
+          bash: `${quotedNodePath} ${quotedHookScriptPath} sessionEnd`,
+          timeoutSec: 10,
+        },
+      ],
+      agentStop: [
+        {
+          type: "command",
+          bash: `${quotedNodePath} ${quotedHookScriptPath} agentStop`,
+          timeoutSec: 10,
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Install Copilot CLI steering hooks in the workspace and export hook env vars.
+ * @param {string[]} resolvedArgs
+ */
+function installCopilotSteeringHooks(resolvedArgs) {
+  try {
+    const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
+    const hooksDir = path.join(workspace, ".github", "hooks");
+    const hookConfigPath = path.join(hooksDir, STEERING_HOOK_CONFIG_FILENAME);
+    const hookScriptPath = path.join(__dirname, "copilot_steering_hook.cjs");
+
+    if (!fs.existsSync(hookScriptPath)) {
+      log(`warning: steering hook script missing at ${hookScriptPath}; this may indicate setup action copy/deploy drift, so Copilot steering hooks will be skipped`);
+      return;
+    }
+
+    // Include run ID, PID, and timestamp to avoid collisions across concurrent/serial runner jobs.
+    // This installer runs once per harness process, so exactly one state path is expected per run.
+    const runID = process.env.GITHUB_RUN_ID || "local";
+    const stateDir = path.join(path.dirname(DEFAULT_STEERING_STATE_PATH), "steering-hooks");
+    fs.mkdirSync(stateDir, { recursive: true });
+    const processStatePath = path.join(stateDir, `copilot-steering-${runID}-${process.pid}-${Date.now()}.json`);
+    const hookLogPath = process.env.GH_AW_COPILOT_STEERING_LOG_PATH || DEFAULT_STEERING_HOOK_LOG_PATH;
+    process.env.GH_AW_COPILOT_STEERING_STATE_PATH = processStatePath;
+    process.env.GH_AW_COPILOT_STEERING_LOG_PATH = hookLogPath;
+    process.env.GH_AW_COPILOT_MAX_RUNS = String(computeMaxAutopilotRuns(resolvedArgs));
+    process.env.GH_AW_TIMEOUT_MINUTES = process.env.GH_AW_TIMEOUT_MINUTES || "30";
+    process.env.GH_AW_STEERING_TIME_WARNING_MINUTES = process.env.GH_AW_STEERING_TIME_WARNING_MINUTES || "5";
+    process.env.GH_AW_STEERING_TIME_CRITICAL_MINUTES = process.env.GH_AW_STEERING_TIME_CRITICAL_MINUTES || "2";
+    process.env.GH_AW_STEERING_RUN_WARNING_REMAINING = process.env.GH_AW_STEERING_RUN_WARNING_REMAINING || "2";
+    process.env.GH_AW_STEERING_RUN_CRITICAL_REMAINING = process.env.GH_AW_STEERING_RUN_CRITICAL_REMAINING || "1";
+    process.env.GITHUB_COPILOT_PROMPT_MODE_REPO_HOOKS = "true";
+    process.env.GITHUB_COPILOT_PROMPT_MODE_EXTENSIONS = "true";
+
+    fs.mkdirSync(hooksDir, { recursive: true });
+    const hookConfig = buildSteeringHookConfig(hookScriptPath, process.execPath);
+    fs.writeFileSync(hookConfigPath, JSON.stringify(hookConfig, null, 2) + "\n", "utf8");
+    log(`installed steering hook config: ${hookConfigPath}`);
+    log(`steering hooks attached: events=sessionStart,sessionEnd,agentStop statePath=${processStatePath} hookLogPath=${hookLogPath}`);
+  } catch (error) {
+    const err = /** @type {Error} */ error;
+    log(`warning: failed to install steering hook config: ${err.message}`);
+  }
+}
+
+function reportSteeringHookLoadStatus() {
+  const hookLogPath = process.env.GH_AW_COPILOT_STEERING_LOG_PATH || DEFAULT_STEERING_HOOK_LOG_PATH;
+
+  try {
+    if (!fs.existsSync(hookLogPath)) {
+      log(`warning: steering hook load check found no hook log file at ${hookLogPath}`);
+      return;
+    }
+    const raw = fs.readFileSync(hookLogPath, "utf8").trim();
+    const lines = raw.split("\n").filter(Boolean);
+    if (lines.length === 0) {
+      log(`warning: steering hook load check found empty hook log file at ${hookLogPath}`);
+      return;
+    }
+    log(`steering hook load check: observed ${lines.length} hook event(s) in ${hookLogPath}`);
+  } catch (error) {
+    const err = /** @type {Error} */ error;
+    log(`warning: steering hook load check failed for ${hookLogPath}: ${err.message}`);
+  }
+}
+
+function cleanupCopilotSteeringState() {
+  const statePath = process.env.GH_AW_COPILOT_STEERING_STATE_PATH || "";
+  if (!statePath) {
+    return;
+  }
+  try {
+    if (fs.existsSync(statePath)) {
+      fs.unlinkSync(statePath);
+      log(`removed steering hook state file: ${statePath}`);
+    }
+  } catch (error) {
+    const err = /** @type {Error} */ error;
+    log(`warning: failed to remove steering hook state file ${statePath}: ${err.message}`);
+  }
+}
+
+/**
  * Main entry point: run copilot with retry logic for partially-executed sessions.
  */
 async function main() {
@@ -310,6 +464,7 @@ async function main() {
 
   await checkCommandAccessible(command);
   const resolvedArgs = resolvePromptFileArgs(args);
+  installCopilotSteeringHooks(resolvedArgs);
 
   // Fetch AWF API proxy reflection data before running the agent to capture initial proxy state.
   // This is best-effort: failures are logged but do not affect the agent run.
@@ -464,7 +619,9 @@ async function main() {
   if (process.env.AWF_REFLECT_ENABLED === "1") {
     await fetchAWFReflect({ logger: log });
   }
+  reportSteeringHookLoadStatus();
 
+  cleanupCopilotSteeringState();
   log(`done: exitCode=${lastExitCode} totalDuration=${formatDuration(Date.now() - driverStartTime)}`);
   process.exit(lastExitCode);
 }
@@ -485,13 +642,18 @@ if (typeof module !== "undefined" && module.exports) {
     extractModelIds,
     fetchAWFReflect,
     fetchModelsFromUrl,
+    buildSteeringHookConfig,
+    reportSteeringHookLoadStatus,
+    computeMaxAutopilotRuns,
     resolvePromptFileArgs,
+    parseMaxAutopilotContinues,
   };
 }
 
 if (require.main === module) {
   main().catch(err => {
     log(`unexpected error: ${err.message}`);
+    cleanupCopilotSteeringState();
     process.exit(1);
   });
 }
