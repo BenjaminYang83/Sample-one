@@ -22,6 +22,30 @@ var actionlintLog = logger.New("cli:actionlint")
 // actionlintVersion caches the actionlint version to avoid repeated Docker calls
 var actionlintVersion string
 
+// actionlintRunOptions configures optional actionlint integrations and ignores.
+type actionlintRunOptions struct {
+	IncludeShellcheck bool
+	IncludePyflakes   bool
+	// IgnorePatterns contains regular expressions passed to actionlint via
+	// repeated -ignore flags to suppress known false positives.
+	IgnorePatterns []string
+}
+
+// buildActionlintIntegrationStatus returns a human-readable description of the
+// shellcheck/pyflakes integration state for actionlint execution messages.
+func buildActionlintIntegrationStatus(includeShellcheck bool, includePyflakes bool) string {
+	switch {
+	case includeShellcheck && includePyflakes:
+		return "with shellcheck/pyflakes"
+	case includeShellcheck:
+		return "with shellcheck only"
+	case includePyflakes:
+		return "with pyflakes only"
+	default:
+		return "without shellcheck/pyflakes"
+	}
+}
+
 // getActionlintDocsURL returns the documentation URL for a given actionlint error kind
 // Error kinds map to documentation anchors at https://github.com/rhysd/actionlint/blob/main/docs/checks.md
 func getActionlintDocsURL(kind string) string {
@@ -187,6 +211,13 @@ func getActionlintVersion() (string, error) {
 
 // runActionlintOnFiles runs the actionlint linter on one or more .lock.yml files using Docker
 func runActionlintOnFiles(lockFiles []string, verbose bool, strict bool) error {
+	return runActionlintOnFilesWithOptions(lockFiles, verbose, strict, actionlintRunOptions{
+		IncludeShellcheck: true,
+		IncludePyflakes:   true,
+	})
+}
+
+func runActionlintOnFilesWithOptions(lockFiles []string, verbose bool, strict bool, options actionlintRunOptions) error {
 	if len(lockFiles) == 0 {
 		return nil
 	}
@@ -236,15 +267,27 @@ func runActionlintOnFiles(lockFiles []string, verbose bool, strict bool) error {
 		"rhysd/actionlint:latest",
 		"-format", "{{json .}}",
 	}
+	if !options.IncludeShellcheck {
+		// Empty value disables shellcheck integration in actionlint.
+		dockerArgs = append(dockerArgs, "-shellcheck=")
+	}
+	if !options.IncludePyflakes {
+		// Empty value disables pyflakes integration in actionlint.
+		dockerArgs = append(dockerArgs, "-pyflakes=")
+	}
+	for _, ignorePattern := range options.IgnorePatterns {
+		dockerArgs = append(dockerArgs, "-ignore", ignorePattern)
+	}
 	dockerArgs = append(dockerArgs, relPaths...)
 
 	cmd := exec.CommandContext(ctx, "docker", dockerArgs...)
 
 	// Always show that actionlint is running (regular verbosity)
+	integrationStatus := buildActionlintIntegrationStatus(options.IncludeShellcheck, options.IncludePyflakes)
 	if len(lockFiles) == 1 {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running actionlint (includes shellcheck & pyflakes) on "+relPaths[0]))
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage("Running actionlint ("+integrationStatus+") on "+relPaths[0]))
 	} else {
-		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint (includes shellcheck & pyflakes) on %d files", len(lockFiles))))
+		fmt.Fprintf(os.Stderr, "%s\n", console.FormatInfoMessage(fmt.Sprintf("Running actionlint (%s) on %d files", integrationStatus, len(lockFiles))))
 	}
 
 	// In verbose mode, also show the command that users can run directly
